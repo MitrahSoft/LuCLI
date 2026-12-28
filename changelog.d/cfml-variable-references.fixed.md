@@ -1,0 +1,1 @@
+**Fix: `cfml` Reads Plain Variable References and Prints Results (`#238`):** `lucli cfml "server.lucee.version"` failed with `can't set key [version] to struct, struct is readonly`, and `lucli cfml "now()"` printed nothing; both now print their value. Plain references also work in `.lucli` scripts and `lucli repl`, and an undefined variable is now reported as an error.

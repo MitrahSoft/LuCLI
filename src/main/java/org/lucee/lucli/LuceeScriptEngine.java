@@ -2,6 +2,7 @@ package org.lucee.lucli;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -40,9 +41,26 @@ public class LuceeScriptEngine {
     
     
     private static LuceeScriptEngine instance;
+
+    /** Whitespace and comments. Possessive, so a long run of comments cannot backtrack. */
+    private static final String GAP = "(?:\\s|/\\*(?s:.*?)\\*/|//[^\\n]*(?:\\n|\\z))*+";
+
+    /**
+     * Statements that look like a variable name when they stand alone. Lucee reads the
+     * words in the second group (tags that work without attributes) as a statement only
+     * when a semicolon follows; without one, {@code query} is a variable.
+     */
+    private static final Pattern STATEMENT_KEYWORD = Pattern.compile(
+        GAP + "(?:(?:abort|break|continue|exit|rethrow|retry|return)" + GAP + "(?:;[;\\s]*)?"
+        + "|(?:application|cache|collection|component|content|dump|feed|flush|header|htmlbody|htmlhead"
+        + "|httpparam|import|interface|invoke|lock|log|login|logout|loop|module|objectcache"
+        + "|processingdirective|procparam|query|queryparam|setting|silent|stopwatch|thread|throw"
+        + "|timeout|timer|trace|transaction)" + GAP + ";[;\\s]*)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern TRAILING_SEMICOLONS = Pattern.compile("[;\\s]+\\z");
     private static final Object lock = new Object();
     
     private ScriptEngine engine;
+    private CountingPrintStream output;
     
     // Ensure we only perform BaseModule synchronization once per JVM
     private boolean baseModuleEnsured = false;
@@ -172,7 +190,19 @@ public class LuceeScriptEngine {
         // Timer.stop("Create ScriptEngineManager");
         
         Timer.start("Get CFML Engine by Name");
-        ScriptEngine engine = new LuceeScriptEngineFactory().getScriptEngine();
+        // Lucee keeps the System.out it finds here for everything it outputs
+        PrintStream originalOut = System.out;
+        output = new CountingPrintStream(originalOut);
+        ScriptEngine engine;
+        try {
+            System.setOut(output);
+            engine = new LuceeScriptEngineFactory().getScriptEngine();
+        } finally {
+            // Lucee installs a stream of its own when its debugger is enabled; leave that one
+            if (System.out == output) {
+                System.setOut(originalOut);
+            }
+        }
         Timer.stop("Get CFML Engine by Name");
         
         if (engine == null) {
@@ -202,6 +232,14 @@ public class LuceeScriptEngine {
     }
     
     /**
+     * How many bytes CFML code has output so far. Compare the value before and after an
+     * evaluation to find out whether the code wrote anything.
+     */
+    public long getOutputCount() {
+        return output.getCount();
+    }
+
+    /**
      * Get direct access to the underlying ScriptEngine (use with caution)
      */
     public ScriptEngine getEngine() {
@@ -216,6 +254,57 @@ public class LuceeScriptEngine {
         ensureRuntimeCwdContext();
         String preparedScript = qualifyLocalComponentInstantiations(script);
         return engine.eval(maybePrependCwdImport(preparedScript));
+    }
+
+    /**
+     * Whether the code is a single CFML expression, as opposed to an assignment, a
+     * declaration or one or more statements. Lucee's compiler decides: the code is
+     * compiled in expression position inside a branch that never runs. {@code imp} is the
+     * loosest binding operator, so any expression may follow it, but an assignment may not.
+     */
+    public boolean isExpression(String code) {
+        String expression = stripTrailingSemicolons(code);
+        if (expression.isEmpty() || STATEMENT_KEYWORD.matcher(code).matches()) {
+            return false;
+        }
+        try {
+            // The line break keeps a trailing line comment from hiding the closing bracket
+            eval("if (false) { __lucliProbe = (false imp " + expression + "\n); }");
+            return true;
+        } catch (ScriptException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Evaluate CFML typed by the user. Lucee compiles a statement that is only a variable
+     * reference ({@code server.lucee.version}) as a declaration that assigns an empty string
+     * to it, so an expression is evaluated with {@code return}, which only reads it.
+     * Anything else runs unchanged.
+     */
+    public Object evalUserCode(String code) throws ScriptException {
+        if (isExpression(code)) {
+            return eval("return " + stripTrailingSemicolons(code) + "\n;");
+        }
+        return eval(code);
+    }
+
+    /**
+     * Format an expression result for display: simple values as CFML would output them,
+     * arrays and structs as JSON.
+     */
+    public String formatResult(Object result) throws Exception {
+        engine.put("__lucliResult", result);
+        try {
+            Object formatted = engine.eval(readScriptTemplate("/script_engine/formatResult.cfs"));
+            return formatted != null ? formatted.toString() : String.valueOf(result);
+        } finally {
+            engine.put("__lucliResult", "");
+        }
+    }
+
+    private static String stripTrailingSemicolons(String code) {
+        return code == null ? "" : TRAILING_SEMICOLONS.matcher(code).replaceFirst("").trim();
     }
 
 
