@@ -22,6 +22,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.lucee.lucli.LuCLI;
 import org.lucee.lucli.LuceeScriptEngine;
+import org.lucee.lucli.cli.commands.logic.IfCommand;
+import org.lucee.lucli.cli.commands.logic.XSetCommand;
 
 import picocli.CommandLine;
 
@@ -39,6 +41,10 @@ class CfmlCommandTest {
 
     /** Runs the command in this JVM. Sees printed results and errors, not explicit CFML output. */
     private static Run cfml(String code) {
+        return run(new CfmlCommand(), code);
+    }
+
+    private static Run run(Object command, String... args) {
         PrintStream originalOut = System.out;
         PrintStream originalErr = System.err;
         ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -47,7 +53,7 @@ class CfmlCommandTest {
             LuceeScriptEngine.getInstance(); // its startup messages are not the command's output
             System.setOut(new PrintStream(out, true, StandardCharsets.UTF_8));
             System.setErr(new PrintStream(err, true, StandardCharsets.UTF_8));
-            int exitCode = new CommandLine(new CfmlCommand()).execute(code);
+            int exitCode = new CommandLine(command).execute(args);
             return new Run(exitCode, out.toString(StandardCharsets.UTF_8).trim(),
                 err.toString(StandardCharsets.UTF_8).trim());
         } catch (IOException e) {
@@ -106,6 +112,21 @@ class CfmlCommandTest {
     }
 
     @Test
+    void readsReferencesFollowedByASemicolonAndAComment() throws Exception {
+        LuceeScriptEngine engine = LuceeScriptEngine.getInstance();
+        engine.evalUserCode("cfmlCommandTest = 'kept'");
+        for (String end : List.of("; /* c */", "; // c", "; // c;", ";\n// a\n/* b */ ;", " /* a */ ; // it's", "; /* \" */")) {
+            assertEquals("kept", engine.evalUserCode("cfmlCommandTest" + end), end);
+        }
+        assertEquals("kept", engine.evalUserCode("cfmlCommandTest"));
+        // The same characters inside a string are not a comment
+        for (String text : List.of("a; // b", "a; /* b */", "it''s; // b")) {
+            assertEquals(text.replace("''", "'"), engine.evalUserCode("'" + text + "'; // c"), text);
+            assertEquals(text, engine.evalUserCode("\"" + text + "\""), text);
+        }
+    }
+
+    @Test
     void undefinedVariableIsAnError() throws Exception {
         LuceeScriptEngine engine = LuceeScriptEngine.getInstance();
         assertThrows(ScriptException.class, () -> engine.evalUserCode("noSuchVariableHere"));
@@ -141,7 +162,8 @@ class CfmlCommandTest {
             assertFalse(engine.isExpression(code), code);
             engine.evalUserCode(code);
         }
-        for (String code : List.of("/* c */ abort;", "abort /* c */;", "abort // c", "query;", "throw;")) {
+        for (String code : List.of("/* c */ abort;", "abort /* c */;", "abort // c", "query;", "throw;",
+            "abort; // c", "flush; // c", "query; /* c */ ;")) {
             assertFalse(engine.isExpression(code), code);
         }
         ScriptException thrown = assertThrows(ScriptException.class, () -> engine.evalUserCode("throw;"));
@@ -177,6 +199,16 @@ class CfmlCommandTest {
         assertFalse(engine.formatResult(engine.evalUserCode("createObject('java','java.lang.Object')")).isEmpty());
     }
 
+    @Test
+    void reportsWhetherTheCodeWasAnExpression() throws Exception {
+        LuceeScriptEngine engine = LuceeScriptEngine.getInstance();
+        LuceeScriptEngine.UserCodeResult sum = engine.runUserCode("1+2");
+        assertTrue(sum.expression());
+        assertEquals("3", engine.formatResult(sum.value()));
+        assertFalse(engine.runUserCode("cfmlCommandTest = 5").expression());
+        assertFalse(engine.runUserCode("flush;").expression());
+    }
+
     // --- the command's output and exit code ---
 
     @Test
@@ -194,6 +226,36 @@ class CfmlCommandTest {
         for (String code : List.of("x=5", "x=5; y=x+6;", "if(true){ x=1; }")) {
             assertPrints("", code, cfml(code));
         }
+    }
+
+    @Test
+    void compoundAssignmentsPrintTheirNewValue() throws Exception {
+        LuceeScriptEngine.getInstance().evalUserCode("cfmlCommandTest = 'a'");
+        assertPrints("ab", "&=", cfml("cfmlCommandTest &= 'b'"));
+        assertPrints("abc", "&=;", cfml("cfmlCommandTest &= 'c'; // note"));
+    }
+
+    @Test
+    void capturedErrorsAreNotUsedAsAValue() throws Exception {
+        Run failed = run(new XSetCommand(), "CFML_TEST=$(cfml noSuchVariableHere)");
+        assertEquals("Set CFML_TEST =", failed.out());
+        assertEquals("", LuCLI.scriptEnvironment.get("CFML_TEST"));
+        assertTrue(failed.err().contains("noSuchVariableHere"), failed.err());
+
+        // An integer result becomes the exit code, but it is still a value
+        run(new XSetCommand(), "CFML_TEST=$(cfml arrayLen([1,2]))");
+        assertEquals("2", LuCLI.scriptEnvironment.get("CFML_TEST"));
+        LuCLI.scriptEnvironment.remove("CFML_TEST");
+    }
+
+    @Test
+    void ifTreatsAFailedConditionAsFalse() throws Exception {
+        LuceeScriptEngine engine = LuceeScriptEngine.getInstance();
+        engine.evalUserCode("cfmlCommandTest = 'before'");
+        run(new IfCommand(), "$(cfml noSuchVariableHere)", "$(cfml cfmlCommandTest=1)");
+        assertEquals("before", engine.evalUserCode("cfmlCommandTest"));
+        run(new IfCommand(), "$(cfml 1 eq 1)", "$(cfml cfmlCommandTest=1)");
+        assertEquals("1", engine.formatResult(engine.evalUserCode("cfmlCommandTest")));
     }
 
     @Test

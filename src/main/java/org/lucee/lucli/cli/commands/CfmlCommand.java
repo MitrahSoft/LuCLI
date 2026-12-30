@@ -67,12 +67,13 @@ public class CfmlCommand implements Callable<Object> {
             String cfmlCode = String.join(" ", cfmlParts);
             LuceeScriptEngine engine = LuceeScriptEngine.getInstance();
             long outputBefore = engine.getOutputCount();
-            result = engine.evalUserCode(cfmlCode);
+            LuceeScriptEngine.UserCodeResult evaluated = engine.runUserCode(cfmlCode);
+            result = evaluated.value();
             boolean hasOutput = engine.getOutputCount() != outputBefore;
 
             // Print what an expression evaluates to, unless the code wrote its own output.
-            // Statements and assignments never print a result.
-            if (result != null && !hasOutput && !isOutputCall(cfmlCode, result) && engine.isExpression(cfmlCode)) {
+            // Statements and plain assignments (x=5) never print a result.
+            if (evaluated.expression() && result != null && !hasOutput && !isOutputCall(cfmlCode, result)) {
                 System.out.println(engine.formatResult(result));
             }
         } 
